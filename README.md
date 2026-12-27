@@ -4,9 +4,11 @@ FrameShift Free is an open-source, optional Windows settings manager written in 
 
 ## Current release status
 
-**0.3 beta candidate.** Signing and interactive validation are pending. No signed public binary is available from this repository yet. Use only binaries identified by the official project website after publication; do not treat an unsigned developer build as a final release.
+**0.3.1 private release candidate.** The v0.3.1 source is undergoing release review. The storefront still offers the older unsigned v0.2 beta. Signing, real-settings interactive validation and physical gaming-PC tests are pending. No signed public binary is available from this repository.
 
-The revised open-source candidate compiled using the official Microsoft C# compiler, passed automated tests of isolated backup persistence, exact rollback and conflict detection, and returned no matching Defender detections after a custom scan on a Windows 11 virtual machine. Interactive desktop testing (real settings Apply/Revert) and physical-PC testing remain outstanding. The tested unsigned candidate SHA-256 is `475acefd338427dde75e839921e3a6966726957e90d4de6aed887ba10338ab0e`. This is a development-build hash, not the hash of a signed final release.
+The new candidate compiled using the Microsoft C# compiler with warnings treated as errors. Automated tests passed for isolated journal validation, account isolation, recovery persistence, lock handling, the shared Apply transaction, failed writes, readback failures, exact rollback and preserving independent changes. A separate non-interactive WinForms smoke test passed at 960×780 and 580×540, including a read-only scan and safe empty-selection Apply/Revert. Microsoft Defender custom scan start and completion events matched the exact binary; no matching threat detections were reported. These results do not establish universal safety or prove that SmartScreen will recognize the file.
+
+The tested unsigned v0.3.1 candidate SHA-256 is `ce204cc75819247a8f1dbe6faf02f6e789d500f0cd40ac114ddf8c0319722cb1`. This is a private development-build hash, not the hash of a signed final release. See [release testing checklist](docs/TESTING.md) for pending launch gates.
 
 ## How it works
 
@@ -27,7 +29,7 @@ From the repository directory in Windows PowerShell, run:
 .\scripts\build.ps1
 ```
 
-The script uses the installed Microsoft .NET Framework C# compiler and stops on compiler warnings. It produces an **unsigned development binary** at `dist/FrameShift-Free-v0.3.exe`, plus a SHA-256 file. The self-test exercises isolated fixtures and a read-only power-plan check. For actual system settings, use an isolated disposable VM with a checkpoint and complete the [manual test checklist](docs/TESTING.md). Never disable Windows security to run an untrusted build.
+The script uses the installed Microsoft .NET Framework C# compiler and stops on compiler warnings. It produces an **unsigned development binary** at `dist/FrameShift-Free-v0.3.1.exe`, plus a SHA-256 file. The self-test exercises the shared transaction engine with isolated fixtures and a read-only power-plan check. The separate `scripts/test-ui.ps1` smoke test verifies desktop toolbar layout, read-only Scan and no-op Apply/Revert without modifying system preferences. For actual system settings, use an isolated disposable VM with a checkpoint and complete the [manual test checklist](docs/TESTING.md). Never disable Windows security to run an untrusted build.
 
 ## Uninstall
 
