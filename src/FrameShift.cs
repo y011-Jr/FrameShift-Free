@@ -22,8 +22,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("FrameShift Tweaks")]
 [assembly: AssemblyDescription("Optional Windows settings management with verified restore and per-setting backups")]
 [assembly: AssemblyCompany("FrameShift Tweaks")]
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.3.1.0")]
+[assembly: AssemblyFileVersion("0.3.1.0")]
 
 namespace FrameShift {
     public sealed class BackupRow {
@@ -109,10 +109,44 @@ namespace FrameShift {
         internal static bool Same(string a,string b) { return string.Equals(a,b,StringComparison.Ordinal); }
         internal static string Numbers(int[] a) { return string.Join(",", a.Select(n=>n.ToString(CultureInfo.InvariantCulture)).ToArray()); }
         internal static int[] ParseNumbers(string s,int length) {
-            if(s==null) throw new InvalidDataException("Missing backup value");
-            int[] values=s.Split(',').Select(v=>int.Parse(v,CultureInfo.InvariantCulture)).ToArray();
-            if(values.Length!=length) throw new InvalidDataException("Invalid backup value");
+            if(s==null || s.Length>128) throw new InvalidDataException("Invalid backup value");
+            string[] parts=s.Split(',');
+            if(parts.Length!=length) throw new InvalidDataException("Invalid backup value");
+            int[] values=new int[length];
+            for(int i=0;i<length;i++) if(!int.TryParse(parts[i],NumberStyles.Integer,CultureInfo.InvariantCulture,out values[i]))
+                throw new InvalidDataException("Invalid backup number");
             return values;
+        }
+        // Validate the entire journal without reading or changing operating-system settings.
+        // This catches corrupted/forged targets before any rollback attempt, including power.
+        internal static void ValidateBackup(BackupRow row) {
+            if(row==null || string.IsNullOrEmpty(row.Id) || row.Id.Length>1030 || Same(row.Before,row.After))
+                throw new InvalidDataException("Invalid saved setting");
+            Setting setting=Find(row.Id);
+            if(row.Id=="power") {
+                Guid original;
+                if(!Guid.TryParseExact(row.Before,"D",out original) || original==Guid.Empty ||
+                    !Same(row.Before,original.ToString("D")) || !Same(row.After,High.ToString("D")))
+                    throw new InvalidDataException("Invalid saved power plan");
+                return;
+            }
+            if(row.Id.StartsWith("game:",StringComparison.Ordinal)) {
+                if((row.Before!=null && (row.Before.Length>4096 || row.Before.IndexOf('\0')>=0)) ||
+                    row.After==null || row.After.Length>4140 || row.After.IndexOf('\0')>=0)
+                    throw new InvalidDataException("Invalid compatibility backup");
+            } else if(row.Id=="mouse") {
+                int[] v=ParseNumbers(row.Before,3);
+                if(v[0]<0 || v[1]<0 || v[2]<0 || v[2]>2 || !Same(row.Before,Numbers(v)))
+                    throw new InvalidDataException("Invalid mouse backup");
+            } else if(row.Id=="sticky" || row.Id=="filter") {
+                int flags;
+                if(!int.TryParse(row.Before,NumberStyles.None,CultureInfo.InvariantCulture,out flags) ||
+                    (flags&~12)!=0 || !Same(row.Before,flags.ToString(CultureInfo.InvariantCulture)))
+                    throw new InvalidDataException("Invalid accessibility backup");
+            } else if(row.Before!="0" && row.Before!="1") {
+                throw new InvalidDataException("Invalid Boolean backup");
+            }
+            if(!Same(setting.Desired(row.Before),row.After)) throw new InvalidDataException("Unexpected saved target");
         }
         private static void CheckCapturePolicy() {
             using(RegistryKey k=Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\GameDVR")) {
@@ -199,7 +233,9 @@ namespace FrameShift {
         private static bool SafeGamePath(string path) {
             if(string.IsNullOrWhiteSpace(path) || path.Length>1024 || !Path.IsPathRooted(path)) return false;
             try {
-                if(!string.Equals(Path.GetFullPath(path),path,StringComparison.OrdinalIgnoreCase)) return false;
+                if(path.Length<4 || path[1]!=':' || path[2]!='\\' || path.Substring(2).IndexOf(':')>=0 ||
+                    path.IndexOfAny(Path.GetInvalidPathChars())>=0 ||
+                    !string.Equals(Path.GetFullPath(path),path,StringComparison.OrdinalIgnoreCase)) return false;
                 string name=Path.GetFileName(path);
                 return new[]{"FortniteClient-Win64-Shipping.exe","VALORANT-Win64-Shipping.exe","RobloxPlayerBeta.exe"}.Contains(name,StringComparer.OrdinalIgnoreCase)
                     && path.Length>=3 && path[1]==':' && path[2]=='\\';
@@ -331,7 +367,12 @@ namespace FrameShift {
             sid=WindowsIdentity.GetCurrent().User.Value;
             string directory=isolatedTestDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"FrameShift-Store");
             Directory.CreateDirectory(directory);
+            RejectReparse(directory);
             file=Path.Combine(directory,"rollback.xml");
+            RejectReparse(file);RejectReparse(file+".previous");
+            if(!File.Exists(file) && File.Exists(file+".previous"))
+                throw new InvalidDataException("The main recovery journal is missing. Preserve the previous journal and seek recovery assistance.");
+            RejectReparse(Path.Combine(directory,"session.lock"));
             mutex=new FileStream(Path.Combine(directory,"session.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
             try {
                 Data=new Backup{UserSid=sid};
@@ -342,18 +383,30 @@ namespace FrameShift {
                     if(Data==null || Data.UserSid!=sid || Data.Changes==null || Data.Changes.Count>200 || Data.Changes.Any(r=>r==null||r.Id==null) ||
                        Data.Changes.Select(r=>r.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=Data.Changes.Count)
                         throw new InvalidDataException("Backup invalid or belongs to another Windows account");
-                    foreach(BackupRow row in Data.Changes) Settings.Find(row.Id);
+                    foreach(BackupRow row in Data.Changes) Settings.ValidateBackup(row);
                 }
             }catch {mutex.Dispose();throw;}
         }
+        private static void RejectReparse(string path) {
+            if((File.Exists(path) || Directory.Exists(path)) && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+                throw new InvalidDataException("Recovery path cannot be a symbolic link or junction");
+        }
         internal void Save() {
-            string temp=file+".tmp";
-            using(var stream=new FileStream(temp,FileMode.Create,FileAccess.Write,FileShare.None)) {
-                new XmlSerializer(typeof(Backup)).Serialize(stream,Data);stream.Flush(true);
-            }
-            if(File.Exists(file)) File.Replace(temp,file,file+".previous");else File.Move(temp,file);
+            // A unique CreateNew file avoids following an existing temporary-file link.
+            string temp=file+"."+Guid.NewGuid().ToString("N")+".tmp";
+            RejectReparse(Path.GetDirectoryName(file));
+            RejectReparse(file);RejectReparse(file+".previous");
+            try {
+                using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                    new XmlSerializer(typeof(Backup)).Serialize(stream,Data);stream.Flush(true);
+                }
+                if(File.Exists(file)) File.Replace(temp,file,file+".previous");else File.Move(temp,file);
+            } finally { if(File.Exists(temp)) File.Delete(temp); }
         }
         internal void Add(BackupRow row) {
+            Settings.ValidateBackup(row);
+            if(Data.Changes.Count>=200 || Data.Changes.Any(r=>string.Equals(r.Id,row.Id,StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("Duplicate or excessive saved settings");
             Data.Changes.Add(row);
             try{Save();}catch{Data.Changes.RemoveAt(Data.Changes.Count-1);throw;}
         }
@@ -372,8 +425,9 @@ namespace FrameShift {
         private readonly Color background=Color.FromArgb(18,13,29), panel=Color.FromArgb(31,23,48), purple=Color.FromArgb(135,60,235);
         private List<Setting> available=new List<Setting>();
         internal MainForm(Journal j) {
-            journal=j; Text="FrameShift Free | 0.3 open-source beta"; Font=new Font("Segoe UI",10); BackColor=background; ForeColor=Color.White;
-            Size=new Size(960,780); MinimumSize=new Size(820,650); StartPosition=FormStartPosition.CenterScreen;
+            journal=j; Text="FrameShift Free | 0.3.1 open-source beta"; Font=new Font("Segoe UI",10); BackColor=background; ForeColor=Color.White;
+            AutoScaleMode=AutoScaleMode.Font;
+            Size=new Size(960,780); MinimumSize=new Size(580,540); StartPosition=FormStartPosition.CenterScreen;
             var root=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=7,Padding=new Padding(26),BackColor=background};
             root.RowStyles.Add(new RowStyle(SizeType.Absolute,55));root.RowStyles.Add(new RowStyle(SizeType.Absolute,48));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute,48));root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));
@@ -381,9 +435,21 @@ namespace FrameShift {
             var heading=new Label {Text="FrameShift / Free",Font=new Font("Segoe UI",26,FontStyle.Bold),ForeColor=Color.White,Dock=DockStyle.Fill};
             root.Controls.Add(heading,0,0);
             root.Controls.Add(new Label {Text="Review optional Windows settings before applying. A verified restore point and exact backups are required. No FPS or latency guarantees.",Dock=DockStyle.Fill,ForeColor=Color.FromArgb(206,197,224)},0,1);
-            var buttons=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,Padding=new Padding(0)};
+            var buttons=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=true,Padding=new Padding(0)};
             scan=MakeButton("Scan settings",150,panel);apply=MakeButton("Optimise selected",170,purple);revert=MakeButton("Revert all",130,panel);settings=MakeButton("Windows settings",160,panel);
             buttons.Controls.AddRange(new Control[]{scan,apply,revert,settings});root.Controls.Add(buttons,0,2);
+            buttons.SizeChanged+=delegate {
+                int width=buttons.Controls.Cast<Control>().Sum(c=>c.Width+c.Margin.Horizontal);
+                int height=buttons.Controls.Cast<Control>().Max(c=>c.Height+c.Margin.Vertical);
+                int rows=1,used=0;
+                foreach(Control button in buttons.Controls) {
+                    int w=button.Width+button.Margin.Horizontal;
+                    if(used>0 && used+w>buttons.ClientSize.Width){rows++;used=0;}
+                    used+=w;
+                }
+                int target=width<=buttons.ClientSize.Width?height+9:height*rows+12;
+                if(root.RowStyles[2].Height!=target) root.RowStyles[2].Height=target;
+            };
             status=new Label{Text="Scan to review changes",Dock=DockStyle.Fill,ForeColor=Color.FromArgb(194,160,255),Font=new Font("Segoe UI",11,FontStyle.Bold)};
             root.Controls.Add(status,0,3);
             choices=new CheckedListBox {Dock=DockStyle.Fill,CheckOnClick=true,BackColor=panel,ForeColor=Color.White,BorderStyle=BorderStyle.FixedSingle,HorizontalScrollbar=true};
@@ -442,41 +508,51 @@ namespace FrameShift {
             foreach(Setting s in selected) {
                 try {
                     string old=s.Read(),next=s.Desired(old);
-                    if(!Settings.Same(old,next)) pending.Add(new BackupRow{Id=s.Id,Before=old,After=next});
+                    if(!Settings.Same(old,next)) {
+                        var row=new BackupRow{Id=s.Id,Before=old,After=next};
+                        Settings.ValidateBackup(row);pending.Add(row);
+                    }
                 }catch(Exception e){Log("SKIP: "+s.Label+" — "+e.Message);}
             }
             if(pending.Count==0){Log("No supported changes needed.");return;}
+            if(pending.Count>200){Log("Select 200 or fewer changes to keep the recovery journal bounded.");return;}
             string summary=string.Join("\n",pending.Select(r=>"• "+Settings.Find(r.Id).Label).ToArray());
             if(MessageBox.Show(this,"Apply these "+pending.Count+" selected Windows preferences?\n\n"+summary+"\n\nA verified restore point and a saved backup are required. No performance gains are guaranteed.","Review changes",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes){Log("Cancelled.");return;}
             if(!Recovery.VerifyOrCreate(this,Log)) return;
-            foreach(BackupRow row in pending) {
-                Setting s=Settings.Find(row.Id);
-                try {
-                    if(!Settings.Same(s.Read(),row.Before)){Log("SKIP: changed since scan — "+s.Label);continue;}
-                    if(!Settings.Same(s.Desired(row.Before),row.After)){Log("SKIP: prerequisites changed — "+s.Label);continue;}
-                    journal.Add(row); // Persist before writing any setting.
-                }catch(Exception e){Log("STOPPED before write: "+e.Message);break;}
-                try {
-                    s.Write(row.After);
-                    if(!Settings.Same(s.Read(),row.After))throw new InvalidOperationException("Readback mismatch");
-                    Log("VERIFIED SET: "+s.Label);
-                }catch(Exception e) {
-                    Log("FAILED: "+s.Label+" — "+e.Message);
-                    try{RevertOne(row);Log("Original setting verified.");}catch(Exception recovery){Log("Recovery needed; backup retained: "+recovery.Message);}
-                    break;
-                }
-            }
+            foreach(BackupRow row in pending)
+                if(!ApplyOne(journal,row,Settings.Find(row.Id),Log)) break;
             Log("Saved changes: "+journal.Data.Changes.Count+". Windows or games may need restarting.");Scan();
+        }
+        // Use the identical transaction engine for the UI and isolated automated fixtures.
+        // Returns false on a failed transaction, true for successfully applied or safely skipped.
+        internal static bool ApplyOne(Journal journal,BackupRow row,Setting s,Action<string> log) {
+            try {
+                Settings.ValidateBackup(row);
+                if(!Settings.Same(row.Id,s.Id)) throw new InvalidDataException("Apply setting mismatch");
+                if(!Settings.Same(s.Read(),row.Before)){log("SKIP: changed since scan — "+s.Label);return true;}
+                if(!Settings.Same(s.Desired(row.Before),row.After)){log("SKIP: prerequisites changed — "+s.Label);return true;}
+                journal.Add(row); // Persist before writing any setting.
+            }catch(Exception e){log("STOPPED before write: "+e.Message);return false;}
+            try {
+                s.Write(row.After);
+                if(!Settings.Same(s.Read(),row.After))throw new InvalidOperationException("Readback mismatch");
+                log("VERIFIED SET: "+s.Label);return true;
+            }catch(Exception e) {
+                log("FAILED: "+s.Label+" — "+e.Message);
+                try{RestoreOne(journal,row,s);log("Original setting verified.");}
+                catch(Exception recovery){log("Recovery needed; backup retained: "+recovery.Message);}
+                return false;
+            }
         }
         private void RevertOne(BackupRow row) {
             RestoreOne(journal,row,Settings.Find(row.Id));
         }
         internal static void RestoreOne(Journal journal,BackupRow row,Setting s) {
+            Settings.ValidateBackup(row);
+            if(!Settings.Same(row.Id,s.Id)) throw new InvalidDataException("Recovery setting mismatch");
             string current=s.Read();
             if(!Settings.Same(current,row.Before)) {
                 if(!Settings.Same(current,row.After)) throw new InvalidOperationException("Setting changed independently; saved backup retained");
-                // Constrain recovery to a previously recognised operation and its expected target.
-                if(row.Id!="power" && !Settings.Same(s.Desired(row.Before),row.After))throw new InvalidDataException("Unexpected backup target");
                 s.Write(row.Before);
                 if(!Settings.Same(s.Read(),row.Before))throw new InvalidOperationException("Revert readback mismatch");
             }
@@ -499,13 +575,59 @@ namespace FrameShift {
                     if(!Settings.Same(null,null) || Settings.Same(null,"") || Settings.Numbers(Settings.ParseNumbers("6,10,1",3))!="6,10,1")throw new Exception("State serialization");
                     bool rejected=false;try{Settings.Find("unknown");}catch(InvalidDataException){rejected=true;}if(!rejected)throw new Exception("Unknown setting accepted");
                     rejected=false;try{Settings.Game(@"C:\Windows\not-a-game.exe");}catch(InvalidDataException){rejected=true;}if(!rejected)throw new Exception("Non-game path accepted");
+                    // Journal validation is deliberately OS-independent and fails closed.
+                    var invalid=new[]{
+                        new BackupRow{Id="menu",Before="42",After="0"},
+                        new BackupRow{Id="menu",Before="1",After="1"},
+                        new BackupRow{Id="sticky",Before="16",After="0"},
+                        new BackupRow{Id="mouse",Before="6,10,3",After="6,10,0"},
+                        new BackupRow{Id="mouse",Before="6,10,2",After="1,10,0"},
+                        new BackupRow{Id="power",Before="381b4222-f694-41f0-9685-ff5bb260df2e",After="a1841308-3541-4fab-bc81-f71556f20b4a"},
+                        new BackupRow{Id=@"game:C:\Games\RobloxPlayerBeta.exe",Before=null,After="RUNASADMIN"}
+                    };
+                    foreach(BackupRow row in invalid) {
+                        rejected=false;try{Settings.ValidateBackup(row);}catch(InvalidDataException){rejected=true;}
+                        if(!rejected)throw new Exception("Invalid backup accepted: "+row.Id);
+                    }
+                    Settings.ValidateBackup(new BackupRow{Id="power",Before="381b4222-f694-41f0-9685-ff5bb260df2e",After="8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"});
+                    Settings.ValidateBackup(new BackupRow{Id=@"game:C:\Games\RobloxPlayerBeta.exe",Before=null,After="~ DISABLEDXMAXIMIZEDWINDOWEDMODE"});
                     // Exercise persistent backup, locking, exact rollback and conflicting edits without touching Windows preferences.
                     string fixture=Path.Combine(Path.GetTempPath(),"FrameShift-test-"+Guid.NewGuid().ToString("N"));
                     try {
                         string current="1";
                         var setting=new Setting{Id="menu",Read=()=>current,Desired=old=>"0",Write=v=>current=v};
                         using(var j=new Journal(fixture)) {
-                            j.Add(new BackupRow{Id="menu",Before="1",After="0"});
+                            Action<string> quiet=message=>Trace.WriteLine(message);
+                            var change=new BackupRow{Id="menu",Before="1",After="0"};
+                            var checkedWrite=new Setting{Id="menu",Label="Fixture",Read=()=>current,Desired=old=>"0",
+                                Write=v=>{
+                                    if(j.Data.Changes.Count!=1 || !File.ReadAllText(Path.Combine(fixture,"rollback.xml")).Contains("<Id>menu</Id>"))
+                                        throw new Exception("Write preceded durable journal");
+                                    current=v;
+                                }};
+                            if(!MainForm.ApplyOne(j,change,checkedWrite,quiet) || current!="0" || j.Data.Changes.Count!=1)
+                                throw new Exception("Apply success or backup ordering");
+                            MainForm.RestoreOne(j,change,setting);
+                            // A stale read or changed prerequisites must never write a setting.
+                            current="external";
+                            if(!MainForm.ApplyOne(j,change,checkedWrite,quiet) || current!="external" || j.Data.Changes.Count!=0)
+                                throw new Exception("Stale apply changed a preference");
+                            current="1";
+                            var prerequisite=new Setting{Id="menu",Read=()=>current,Desired=old=>"1",Write=v=>{throw new Exception("Unexpected write");}};
+                            if(!MainForm.ApplyOne(j,change,prerequisite,quiet) || current!="1" || j.Data.Changes.Count!=0)
+                                throw new Exception("Prerequisite check");
+                            var refusesWrite=new Setting{Id="menu",Read=()=>current,Desired=old=>"0",Write=v=>{throw new IOException("Fixture failure");}};
+                            if(MainForm.ApplyOne(j,change,refusesWrite,quiet) || current!="1" || j.Data.Changes.Count!=0)
+                                throw new Exception("Failed apply cleanup");
+                            var uncertainWrite=new Setting{Id="menu",Read=()=>current,Desired=old=>"0",Write=v=>current="external"};
+                            if(MainForm.ApplyOne(j,change,uncertainWrite,quiet) || current!="external" || j.Data.Changes.Count!=1)
+                                throw new Exception("Readback mismatch lost recovery journal");
+                            current="1";MainForm.RestoreOne(j,change,setting);
+                            if(!MainForm.ApplyOne(j,change,checkedWrite,quiet) || current!="0")
+                                throw new Exception("Repeat apply");
+                            bool duplicate=false;
+                            try{j.Add(new BackupRow{Id="menu",Before="1",After="0"});}catch(InvalidDataException){duplicate=true;}
+                            if(!duplicate || j.Data.Changes.Count!=1)throw new Exception("Duplicate backup accepted");
                             bool locked=false;
                             try {using(var second=new Journal(fixture)) {}} catch(IOException) {locked=true;}
                             if(!locked) throw new Exception("Journal lock");
@@ -520,16 +642,33 @@ namespace FrameShift {
                             bool conflict=false;
                             try{MainForm.RestoreOne(j,j.Data.Changes[0],setting);}catch(InvalidOperationException){conflict=true;}
                             if(!conflict||current!="external"||j.Data.Changes.Count!=1)throw new Exception("Independent changes protected");
+                            current="0";
+                            var failedWrite=new Setting{Id="menu",Read=()=>current,Desired=old=>"0",Write=v=>{throw new IOException("fixture write failure");}};
+                            bool writeFailed=false;
+                            try{MainForm.RestoreOne(j,j.Data.Changes[0],failedWrite);}catch(IOException){writeFailed=true;}
+                            if(!writeFailed || j.Data.Changes.Count!=1 || current!="0")throw new Exception("Failed rollback lost journal");
                             current="1";
                             MainForm.RestoreOne(j,j.Data.Changes[0],setting);
                         }
                         using(var j=new Journal(fixture)) if(j.Data.Changes.Count!=0)throw new Exception("Cleanup persistence");
+                        // Foreign-user or malformed records cannot reach the recovery engine.
+                        string path=Path.Combine(fixture,"rollback.xml");
+                        using(var writer=File.Create(path)) new XmlSerializer(typeof(Backup)).Serialize(writer,new Backup {
+                            UserSid="S-1-0-0",Changes=new List<BackupRow>{new BackupRow{Id="menu",Before="1",After="0"}}
+                        });
+                        rejected=false;try{using(var j=new Journal(fixture)) {}}catch(InvalidDataException){rejected=true;}
+                        if(!rejected)throw new Exception("Foreign account journal accepted");
+                        using(var writer=File.Create(path)) new XmlSerializer(typeof(Backup)).Serialize(writer,new Backup {
+                            UserSid=WindowsIdentity.GetCurrent().User.Value,Changes=new List<BackupRow>{new BackupRow{Id="menu",Before="42",After="0"}}
+                        });
+                        rejected=false;try{using(var j=new Journal(fixture)) {}}catch(InvalidDataException){rejected=true;}
+                        if(!rejected)throw new Exception("Malformed journal accepted");
                     } finally {if(Directory.Exists(fixture)) Directory.Delete(fixture,true);}
                     // Native read-only probe confirms Windows power APIs work; no plan changes.
                     Guid active;
                     if(!Guid.TryParse(Native.ActivePower(),out active)||!Native.HasPower(active))throw new Exception("Active power plan");
                     Environment.ExitCode=0;
-                }catch {Environment.ExitCode=1;} return;
+                }catch(Exception error) {Trace.WriteLine(error.ToString());Environment.ExitCode=1;} return;
             }
             Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
             try {
