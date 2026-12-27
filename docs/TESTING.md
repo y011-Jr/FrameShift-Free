@@ -16,4 +16,4 @@ Use an isolated Windows 11 x64 VM with a checkpoint and security protections ena
 - After any signature: verify the trusted Authenticode chain, publisher, timestamp, SHA-256 and Defender scan of the exact signed file. Download it from the intended public website in a fresh test environment and record browser and SmartScreen behavior. Do not promise no warnings.
 - Physical gaming-PC compatibility and performance testing remain separate; no FPS or latency guarantee.
 
-The automated self-test deliberately avoids real preference writes. It does not replace this checklist.
+The automated self-test deliberately avoids real preference writes. It tests the same Apply/Restore transaction code used by the GUI with isolated fixtures, including readback failures and retained recovery data. The separate Windows PowerShell `scripts/test-ui.ps1` accepts the exact candidate executable as its required `-Executable` parameter and checks normal/compact toolbar layout, read-only scan and safe empty Apply/Revert. It does not replace interactive and physical hardware testing.
